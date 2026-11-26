@@ -21,13 +21,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 */
 
 #include <gccore.h>
+#include <bte/bte.h>
+#include <ogc/lwp_watchdog.h>
 #include <wiiuse/wpad.h>
 #include <wiikeyboard/usbkeyboard.h>
 #include <sys/time.h>
 #include <sys/unistd.h>
 
 #include "Input.h"
-#include "gecko.h"
 
 s8 _input_init = 0;
 u32 _STM_input_pressed = 0;
@@ -86,13 +87,16 @@ void KBEventHandler(USBKeyboard_event event)
 
 void *kbd_thread (void *arg) 
 {
+	u64 lastProbe = 0;
 	while (!kbd_should_quit) 
 	{
-		if(!USBKeyboard_IsConnected() && USBKeyboard_Open(KBEventHandler) >= 0)
+		const u64 now = gettime();
+		// Back off between USB discovery probes.
+		if (!USBKeyboard_IsConnected() && (!lastProbe || ticks_to_millisecs(now - lastProbe) >= 250))
 		{
-			//wake up the keyboard by sending it a command.
-			//im looking at you, you bastard LINQ keyboard.
-			USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, false);
+			lastProbe = now;
+			if (USBKeyboard_Open(KBEventHandler) >= 0)
+				USBKeyboard_SetLed(USBKEYBOARD_LEDCAPS, false);
 		}
 
 		USBKeyboard_Scan();
@@ -147,12 +151,7 @@ s8 Input_Init( void )
 
 	// Even if the thread fails to start, 
 	kbd_should_quit = false;
-	LWP_CreateThread(	&kbd_handle,
-							kbd_thread,
-							NULL,
-							NULL,
-							16*1024,
-							50);
+	LWP_CreateThread(&kbd_handle, kbd_thread, NULL, NULL, 16*1024, 50);
 
 	_input_init = 1;
 	return r;
@@ -175,6 +174,9 @@ void Input_Shutdown( bool disconnectWPAD )
 		}
 	}	
 
+	// libogc 3.2.1 frees the Wii Remote state before stopping Bluetooth.
+	// Stop the transport while pending reports still have valid callback data.
+	BTE_Shutdown();
 	WPAD_Shutdown();
 
 	//signal thread to exit, if it would hang on a USBRead the close will cancel it.
@@ -188,7 +190,6 @@ void Input_Shutdown( bool disconnectWPAD )
 		LWP_JoinThread(kbd_handle, NULL);
 		kbd_handle = LWP_THREAD_NULL;
 	}
-
 	_input_init = 0;
 }
 u32 Input_ScanPads( void )

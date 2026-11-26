@@ -25,54 +25,38 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <unistd.h>
 #include <string.h>
 #include <sys/param.h>
+#include <atomic>
 
 #include <gccore.h>
-#include <ogc/mutex.h>
 
 #include "mount.h"
 #include "settings.h"
 #include "gecko.h"
 
-#define SD_MOUNTPOINT "sd"
 #define SD_UNMOUNTPOINT "sd:"
-#define USB_MOUNTPOINT "usb"
 #define USB_UNMOUNTPOINT "usb:"
 #define NAND_MOUNTPOINT ""
 
 using namespace std;
 
-//we have this since libogc does not support std::mutex & std::unique_lock
-class MutexLock
-{
-private:
-	mutex_t _mutex;
-public:
-	explicit MutexLock(mutex_t mutex) : _mutex(mutex) 
-	{ 
-		LWP_MutexLock(_mutex);
-	}
-	~MutexLock()
-	{
-		LWP_MutexUnlock(_mutex);
-	}
-};
-
-string __mountPoint = SD_MOUNTPOINT;
-static mountChangedCallback __pollCallback = NULL;
+static constexpr char SD_MOUNTPOINT[] = "sd";
+static constexpr char USB_MOUNTPOINT[] = "usb";
+static constexpr char FAT_MOUNTPOINT[] = "fat";
+static atomic<const char*> __mountPoint{SD_MOUNTPOINT};
+static atomic<mountChangedCallback> __pollCallback{nullptr};
 static bool _init = false;
 static u8 notMountableFlag = 0;
-static bool _sdMounted = false;
-static bool _usbMounted = false;
-static mutex_t mountPointMutex;
+static atomic<bool> _sdMounted{false};
+static atomic<bool> _usbMounted{false};
 static lwp_t mnt_thread_handle = LWP_THREAD_NULL;
-static bool quit_thread = 0;
+static atomic<bool> quit_thread{false};
 
 //this tells libdvm to not mount usb automatically, because they can be *very* slow in mounting...
 unsigned g_dvmOgcUsbMount = 0;
 
 void _pollMount(void)
 {
-	MutexLock mountLock(mountPointMutex);
+	const u8 oldFlags = GetMountedFlags();
 
 	//sd card removed?
 	if (_sdMounted && !__io_wiisd.isInserted())
@@ -139,33 +123,37 @@ void _pollMount(void)
 		}
 	}
 
-	string oldMountPoint = __mountPoint;
+	const char* oldMountPoint = __mountPoint.load();
+	const char* mountPoint = oldMountPoint;
 
 	//verify settings and set mountPoint
-	switch (settings->PreferredMountPoint)
+	switch (settings ? settings->PreferredMountPoint : MOUNT_AUTO)
 	{
 		case MOUNT_USB:
-			if (_usbMounted && __mountPoint != USB_MOUNTPOINT)
-				__mountPoint = USB_MOUNTPOINT;
+			if (_usbMounted)
+				mountPoint = USB_MOUNTPOINT;
 			break;
 		case MOUNT_SD:
 		case MOUNT_AUTO:
 		default:
-			if (_sdMounted && __mountPoint != SD_MOUNTPOINT)
-				__mountPoint = SD_MOUNTPOINT;
-			else if (!_sdMounted && _usbMounted && __mountPoint != USB_MOUNTPOINT)
-				__mountPoint = USB_MOUNTPOINT;
-			else if (!_usbMounted && !_sdMounted && __mountPoint != "fat")
-				__mountPoint = "fat";
+			if (_sdMounted)
+				mountPoint = SD_MOUNTPOINT;
+			else if (_usbMounted)
+				mountPoint = USB_MOUNTPOINT;
+			else
+				mountPoint = FAT_MOUNTPOINT;
 			break;
 	}
 
 	//something changed, notify client?
-	if (oldMountPoint != __mountPoint)
+	__mountPoint.store(mountPoint);
+	if (oldMountPoint != mountPoint)
+		gprintf("Mount switch to %s", mountPoint);
+	if (oldMountPoint != mountPoint || oldFlags != GetMountedFlags())
 	{
-		gprintf("Mount switch to %s", __mountPoint.c_str());
-		if (__pollCallback != NULL)
-			__pollCallback(_sdMounted, _usbMounted);
+		const auto callback = __pollCallback.load();
+		if (callback)
+			callback(_sdMounted, _usbMounted);
 	}
 }
 
@@ -174,7 +162,7 @@ void* _mountThread(void* args)
 	while (!quit_thread)
 	{
 		_pollMount();
-		usleep(500);
+		usleep(50000);
 	}
 
 	return 0;
@@ -187,10 +175,8 @@ void InitMounts(mountChangedCallback callback)
 	if (_init)
 		return;
 
-	LWP_MutexInit(&mountPointMutex, false);
 	quit_thread = false;
-	LWP_CreateThread(&mnt_thread_handle, _mountThread, NULL, NULL, 16 * 1024, 50);
-	_init = true;
+	_init = LWP_CreateThread(&mnt_thread_handle, _mountThread, NULL, NULL, 16 * 1024, 50) >= 0;
 }
 
 void ShutdownMounts()
@@ -198,9 +184,8 @@ void ShutdownMounts()
 	if (!_init)
 		return;
 
-	//shutdown the mounting thread
+	// Let an in-flight mount finish before unmounting either device.
 	quit_thread = true;
-	MutexLock mountLock(mountPointMutex);
 	if (mnt_thread_handle != LWP_THREAD_NULL) 
 		LWP_JoinThread(mnt_thread_handle, NULL);
 	mnt_thread_handle = LWP_THREAD_NULL;
@@ -268,10 +253,7 @@ string BuildPath(const char* path, StorageDevice device)
 		case StorageDevice::Auto:
 		default:
 		{
-			if (__mountPoint.length() == 0)
-				mountPoint = "";
-			else
-				mountPoint = __mountPoint;
+			mountPoint = __mountPoint.load();
 			break;
 		}
 	}

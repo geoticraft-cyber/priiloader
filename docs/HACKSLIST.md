@@ -36,12 +36,12 @@
   This hack will patch all games to work with Wiimmfi when run through the disc channel, making running the patcher from the HBC redundant.  
   It does not patch the WiiWare titles, only Disc games.  
 
-## 480p graphics fix in the system menu (Wii)  
-  *The hack will only fix the image in the Wii System Menu.*  
-  Fixes an image display issue that can occur when using 480p display mode.  
-  The bug is in analog video production and the Wii U doesn't do that, it's all digital.  
-  No effect on the vWii, or the Wii Mini either since they were always produced with the hardware fix.  
-  [<u>More info with pictures can be found here</u>](https://www.retrorgb.com/wii-480p-video-bug-discovered.html)  
+## Metroid Prime Trilogy (USA) on PAL at 60 Hz
+
+Allows the NTSC-U disc to start the individual games through the Disc Channel
+on PAL System Menu 4.3E (v514) at 60 Hz. Enable Region Free EVERYTHING to boot
+the import disc. The patch matches the 4.3E code and changes the TV format for
+disc ID R3ME. [Upstream proposal and hardware report](https://github.com/DacoTaco/priiloader/pull/426)
 
 ## Remove NoCopy Save File Protection (Wii, vWii)  
   
@@ -53,14 +53,6 @@
   Unblocks region-locked Wii Disc Titles, Gamecube Disc Titles, and Wii System Menu Titles (WiiWare, VC, Arcade, Channels)  
   The hack does not work with every game.  
   Some video modes might not work properly and some glitches can also occur.  
-
-## No System Menu Background Music  
-  
-  Disables the background music the System Menu plays.  
-
-## No System Menu SFX & Background Music  
-  
-  Disables System Menu sound effects and disables the background music the System Menu plays.  
 
 ## Re-Enable Bannerbomb v2 (Wii-4.3)  
   
@@ -102,10 +94,6 @@
   Some games will show error 002 if they require IOS55 or higher since they check which IOS is running.  
   Useful for testing which games show error 002 without dumping them. If you installed cIOS for 249 the game should probably boot.  
   Force Disc Games to run under IOS248, IOS250, and IOS251 were added to allow booting of cIOSes usually installed in those slots.  
-
-## Remove Deflicker  
-  
-  Disables blur filter in System Menu. It is highly recommended when using 480p display mode.  
 
 ## Block Disc Autoboot  
   
@@ -159,13 +147,45 @@
   Paste it at the end of the `hacks_hash.ini` file.  
   *Remember to generate two hacks if your country observes daylight saving time.*
 
-## Remove Pillarboxing Completely (vWii)  
-  Disables pillarboxing in 16:9 mode that was forced on the 4:3 tiles.  
-  Titles that have IDs starting with these letters will no longer be pillarboxed:  
-  `C, D, E, F, H, J, L, M, N, P, Q, R, S, T, W, X`  
-
 ## Remove Pillarboxing from VC Titles (vWii)  
   Disables pillarboxing in 16:9 mode that was forced on the VC tiles.  
   Titles that have IDs starting with these letters will no longer be pillarboxed:  
-  `C, E, F, J, L, M, N, P, Q, X`  
-  
+  `C, E, F, J, L, M, N, P, Q, X`
+
+## Boot Directly to SD Card Menu (Wii 4.3)
+
+Opens the SD Card Menu once when the Wii Menu starts with a card inserted.
+The Wii Menu opens its ordinary channel grid if it finds no card. You can
+return to the ordinary grid from the SD Card Menu.
+
+## Framebuffer (Wii 4.3)
+
+Matches the Wii Menu’s video output width to its framebuffer width and
+centers the image. Render dimensions, vertical scan area and TV timing
+keep their stock values. The image is narrower than stock because the Wii
+no longer widens it.
+
+## Disable Dithering + Force 24-bit Color (Wii 4.3)
+
+Adds an opt-in System Menu Hacks toggle, off by default. Supports retail Wii
+4.3J/U/E/K (versions 512/513/514/518), with an unmodified menu boot file.
+The menu file is SHA-1 checked before any built-in hooks are installed.
+The option is hidden on vWii and is not applied to games, channels, homebrew,
+or Priiloader's own display. Existing saved hack bits retain their meanings.
+
+Hooks the menu's GXSetPixelFmt to force GX_PF_RGB8_Z24 and GX_ZC_LINEAR,
+and GXSetDither/GXPokeDither to force GX_FALSE. SDK functions still run so
+cached GX state and hardware state stay consistent. All three hook sites
+are validated before any color hook is written. A failed check skips this
+option and writes a diagnostic to the debug log.
+
+Enable the separate Remove Deflicker option if you also want the copy filter
+disabled. Texture-copy formats are preserved: globally forcing GX_TF_CMPR
+would also require checking each destination buffer, texture consumer and
+alpha requirement. RGB8 has no EFB alpha channel, so effects that depend on
+EFB alpha may change. This experimental build has not been tested on a Wii.
+If you see rendering problems, disable this option in Priiloader.
+
+Built using official devkitPPC r51 packages (GCC 16.2.0) and libogc 3.2.1.
+Regional GX symbol addresses are from:
+https://github.com/koopthekoopa/wii-ipl/tree/main/config

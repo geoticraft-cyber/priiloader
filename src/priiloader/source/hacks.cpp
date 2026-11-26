@@ -26,23 +26,150 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <ogc/machine/processor.h>
 #include <string.h>
 #include <vector>
-#include <unistd.h>
 #include <algorithm>
+#include <iterator>
 
 #include "gecko.h"
 #include "hacks.h"
-#include "settings.h"
-#include "error.h"
+#include "MenuBootPatch.h"
+#include "SystemMenu.h"
 #include "mem2_manager.h"
-#include "mount.h"
-
-#define BLOCK_SIZE ALIGN32(32)
+#include "vWii.h"
 
 std::vector<system_hack> system_hacks;
 std::vector<u8> states_hash;
 
-FILE* fat_file_handler = NULL;
-s32 nand_file_handler = -1;
+namespace
+{
+	constexpr char FatHacksPath[] = "/apps/priiloader/hacks_hash.ini";
+	constexpr char NandHacksPath[] = "/title/00000001/00000002/data/hackshas.ini";
+	constexpr char NandStatesPath[] = "/title/00000001/00000002/data/hacksh_s.ini";
+	constexpr char BuiltinStateMarker[] = {'P', 'L', 'H', 1};
+	constexpr size_t BuiltinStateSize = sizeof(BuiltinStateMarker) + 1;
+
+	struct BuiltinHackDefinition
+	{
+		BuiltinMenuHack id;
+		const char* key;
+		const char* description;
+		u16 minVersion;
+		u16 maxVersion;
+	};
+
+	constexpr BuiltinHackDefinition BuiltinHacks[] = {
+		{BuiltinMenuHack::BootSdMenu, "boot_sd_menu", "Boot Directly to SD Card Menu", 512, 518},
+		{BuiltinMenuHack::Framebuffer480, "framebuffer_480", "Framebuffer", 512, 518},
+		{BuiltinMenuHack::DualShock3, "dualshock3", "PS3 Controller (Experimental)", 513, 513},
+		{BuiltinMenuHack::RemoveDeflicker, "remove_deflicker", "Remove Deflicker", 33, 4610},
+		{BuiltinMenuHack::DisableDither24Bit, "disable_dither_24bit", "Disable Dithering + Force 24-bit Color", 512, 518},
+	};
+
+	std::string fatHacksContents;
+	size_t fileHackCount = 0;
+
+	u8 BuiltinStateBit(BuiltinMenuHack id)
+	{
+		return 1u << (static_cast<u8>(id) - 1);
+	}
+
+	std::string ReadNandFile(const char* path)
+	{
+		const s32 fd = ISFS_Open(path, ISFS_OPEN_READ);
+		if (fd < 0)
+			return {};
+
+		STACK_ALIGN(fstats, status, 1, 32);
+		std::string contents;
+		if (ISFS_GetFileStats(fd, status) >= 0 && status->file_length > 0)
+		{
+			const u32 size = status->file_length;
+			auto* buffer = static_cast<char*>(mem_align(32, ALIGN32(size)));
+			if (buffer)
+			{
+				if (ISFS_Read(fd, buffer, size) == static_cast<s32>(size))
+					contents.assign(buffer, size);
+				mem_free(buffer);
+			}
+		}
+		ISFS_Close(fd);
+		return contents;
+	}
+
+	std::string ReadFatHacks(StorageDevice source)
+	{
+		FILE* file = fopen(BuildPath(FatHacksPath, source).c_str(), "rb");
+		if (!file)
+			return {};
+
+		std::string contents;
+		if (fseek(file, 0, SEEK_END) == 0)
+		{
+			const long size = ftell(file);
+			if (size > 0 && fseek(file, 0, SEEK_SET) == 0)
+			{
+				contents.resize(size);
+				if (fread(&contents[0], 1, contents.size(), file) != contents.size())
+					contents.clear();
+			}
+		}
+		fclose(file);
+		return contents;
+	}
+
+	bool WriteNandFile(const char* path, const void* data, u32 size)
+	{
+		auto* buffer = mem_align(32, ALIGN32(size));
+		if (!buffer)
+			return false;
+		memcpy(buffer, data, size);
+
+		s32 fd = ISFS_Open(path, ISFS_OPEN_RW);
+		if (fd >= 0)
+		{
+			STACK_ALIGN(fstats, status, 1, 32);
+			if (ISFS_GetFileStats(fd, status) < 0)
+			{
+				ISFS_Close(fd);
+				mem_free(buffer);
+				return false;
+			}
+			if (status->file_length != size)
+			{
+				ISFS_Close(fd);
+				fd = -1;
+				ISFS_Delete(path);
+			}
+		}
+
+		if (fd < 0 && ISFS_CreateFile(path, 0, 3, 3, 3) >= 0)
+			fd = ISFS_Open(path, ISFS_OPEN_RW);
+
+		bool saved = false;
+		if (fd >= 0)
+		{
+			const s32 written = ISFS_Write(fd, buffer, size);
+			const s32 closed = ISFS_Close(fd);
+			saved = written == static_cast<s32>(size) && closed >= 0;
+		}
+		mem_free(buffer);
+		return saved;
+	}
+}
+
+bool system_hack::AppliesTo(u32 version) const
+{
+	return min_version <= version && version <= max_version &&
+		(builtin == BuiltinMenuHack::None || builtin == BuiltinMenuHack::RemoveDeflicker ||
+		 (!CheckvWii() && SupportsMenuBootHacks(version)));
+}
+
+bool IsBuiltinMenuHackEnabled(BuiltinMenuHack hack)
+{
+	for (size_t i = 0; i < system_hacks.size(); ++i)
+		if (states_hash[i] == 1 && system_hacks[i].builtin == hack)
+			return true;
+	return false;
+}
 
 s32 GetMasterHackIndexByID(const std::string& ID )
 {
@@ -50,9 +177,7 @@ s32 GetMasterHackIndexByID(const std::string& ID )
 	u32 sysver = GetSysMenuVersion();
 	auto it = std::find_if(system_hacks.begin(), system_hacks.end(), [&](const system_hack& obj) 
 		{
-			return obj.masterID == ID && 
-			obj.max_version >= sysver &&
-			obj.min_version <= sysver;
+			return obj.masterID == ID && obj.AppliesTo(sysver);
 		});
 	// if we have an iterator , then we will retrieve the index of the iterator
 	if (it != system_hacks.end())  
@@ -60,144 +185,17 @@ s32 GetMasterHackIndexByID(const std::string& ID )
 	return index;
 }
 
-std::string trim(const std::string& str)
+static std::string trim(const std::string& str)
 {
     size_t first = str.find_first_not_of("\t ");
     if (std::string::npos == first)
-        return str;
+        return {};
 
     size_t last = str.find_last_not_of("\t ");
     return str.substr(first, (last - first + 1));
 }
 
-//we use our own GetLine instead of ifstream because ifstream would increase priiloader's size with 300KB...
-//and eventhough not perfect, this works fine too
-bool GetLine(bool reading_nand, std::string& line, u32 fileSize)
-{
-	char* buf = NULL;	
-	std::string read_line;
-	u32 read_cnt = 0;
-	u32 file_pos = 0;
-	const u16 max_size = 0x2000;
-
-	//Read untill a newline is found
-	try
-	{
-		//get current file position
-		if (reading_nand)
-		{	
-			STACK_ALIGN(fstats, status, 1, 32);
-			ISFS_GetFileStats(nand_file_handler, status);
-			file_pos = status->file_pos;
-		}
-		else
-		{
-			file_pos = ftell(fat_file_handler);
-		}
-
-		buf = static_cast<char*>(mem_align(32,max_size+1));
-		if (!buf)
-		{
-			error = ERROR_MALLOC;
-			throw "error allocating buffer";
-		}
-		memset(buf,0,max_size+1);
-		DCFlushRange(buf, max_size+1);
-
-		//read untill we have a newline or reach EOF
-		while (
-				file_pos < fileSize &&
-				file_pos+read_cnt < fileSize &&
-				strstr(buf, "\n") == NULL && 
-				strstr(buf, "\r") == NULL
-			)
-		{	
-			//are we dealing with a potential overflow?
-			if (read_cnt > max_size)
-				throw "line to long";
-
-			u32 addr = read_cnt + (u32)buf;
-			u32 len = (file_pos+BLOCK_SIZE < fileSize) ? BLOCK_SIZE : fileSize-(file_pos+read_cnt);
-			s32 ret = 0;
-
-			if (reading_nand)
-				ret = ISFS_Read(nand_file_handler, reinterpret_cast<void*>(addr), len );
-			else
-				ret = fread( reinterpret_cast<void*>(addr), sizeof( char ), len, fat_file_handler );
-
-			if(ret <= 0)
-			{
-				std::string err = "Error reading from ";
-				err.append(reading_nand?"NAND":"SD");
-				err.append(" (" + std::to_string(ret) + ")");
-				throw err;
-			}
-
-			//flush memory so we are not hitting cache with the read data
-			//we do +1 so any null terminator is also flushed
-			DCFlushRange(reinterpret_cast<void*>(addr), ALIGN32(ret+1));
-			read_cnt += ret;
-
-			if(strnlen(buf,max_size+1) >= max_size)
-				throw "buf has overflown";
-		}
-
-		//nothing was read
-		if(!buf)
-		{
-			line = "";
-			return false;
-		}
-
-		read_line = std::string(buf);
-		mem_free(buf);
-
-		//find the newline and split the string
-		std::string cut_string = read_line.substr(0,read_line.find("\n"));
-		if(cut_string.length() == 0)
-			cut_string = read_line.substr(0,read_line.find("\r"));
-
-		//set the new file position untill after the \r\n, \r or \n
-		file_pos += cut_string.size()+1;
-
-		//cut off any carriage returns
-		if(cut_string.back() == '\r')
-			cut_string.pop_back();
-		if(cut_string.front() == '\r')
-			cut_string.erase(0, 1);
-
-		line = cut_string;
-
-		//seek file back correctly
-		if (reading_nand)
-		{	
-			ISFS_Seek(nand_file_handler, file_pos, SEEK_SET);
-		}
-		else
-		{
-			fseek( fat_file_handler, file_pos, SEEK_SET);
-		}
-		return line.length() > 0;
-	}
-	catch (char const* ex)
-	{
-		gprintf("GetLine Exception : %s",ex);
-	}
-	catch (const std::string& ex)
-	{
-		gprintf("GetLine Exception : %s",ex);
-	}
-	catch(...)
-	{	
-		gprintf("GetLine General Exception");
-	}
-
-	if (buf)
-		mem_free(buf);
-	line = "";
-	return false;
-}
-bool _processLine(system_hack& hack, std::string &line)
+static bool _processLine(system_hack& hack, std::string &line)
 {
 	try
 	{
@@ -252,6 +250,18 @@ bool _processLine(system_hack& hack, std::string &line)
 		{
 			hack.requiredID = value;
 			return true; 
+		}
+		else if (type == "builtin")
+		{
+			for (const auto& definition : BuiltinHacks)
+			{
+				if (value == definition.key)
+				{
+					hack.builtin = definition.id;
+					return true;
+				}
+			}
+			throw "Unknown built-in System Menu hack";
 		}
 		else if(type == "maxversion")
 		{
@@ -369,7 +379,7 @@ bool _processLine(system_hack& hack, std::string &line)
 
 	return false;
 }
-bool _addOrRejectHack(system_hack& hack)
+static bool _addOrRejectHack(system_hack& hack)
 {
 	try
 	{
@@ -377,12 +387,26 @@ bool _addOrRejectHack(system_hack& hack)
 			hack.min_version > 0 &&
 			hack.max_version > 0 &&
 			hack.desc.length() > 0 &&
-			hack.patches.size() > 0 &&
-			( hack.patches.back().hash.size() > 0 || hack.patches.back().offset > 0) && 
-			hack.patches.back().patch.size() > 0 &&
+			(hack.builtin != BuiltinMenuHack::None ||
+			 (!hack.patches.empty() && !hack.patches.back().patch.empty() &&
+			  (!hack.patches.back().hash.empty() || hack.patches.back().offset > 0))) &&
 			( hack.requiredID.size() == 0 || GetMasterHackIndexByID(hack.requiredID) >= 0 )
 			)
 		{			
+			// Keep the retail deflicker row and its saved index when importing an INI.
+			if (hack.desc == "Remove Deflicker")
+				hack.builtin = BuiltinMenuHack::RemoveDeflicker;
+
+			// Keep legacy state-file indices when an older hacks file is used.
+			if (hack.builtin != BuiltinMenuHack::None ||
+				hack.desc == "480p graphics fix in system menu" || hack.desc == "Remove Deflicker" ||
+				hack.desc == "No System Menu Background Music" ||
+				hack.desc == "No System Menu SFX & Background Music")
+				hack.patches.clear();
+			if (hack.builtin != BuiltinMenuHack::None &&
+				std::any_of(system_hacks.begin(), system_hacks.end(),
+					[&](const system_hack& entry) { return entry.builtin == hack.builtin; }))
+				hack.builtin = BuiltinMenuHack::None;
 			gdprintf("loaded %s (v%d - v%d)",hack.desc.c_str(),hack.min_version,hack.max_version);
 			system_hacks.push_back(hack);
 			return true;
@@ -399,223 +423,119 @@ bool _addOrRejectHack(system_hack& hack)
 		return false;
 	}
 }
-s8 LoadSystemHacks(StorageDevice source)
+bool LoadSystemHacks(StorageDevice source)
 {
-	//system_hacks already loaded
-	if (system_hacks.size() || states_hash.size()) 
-	{
-		system_hacks.clear();
-		states_hash.clear();
-	}
+	system_hacks.clear();
+	states_hash.clear();
+	fatHacksContents.clear();
+	fileHackCount = 0;
 
-	//clear any possible open handlers
-	if (nand_file_handler >= 0)
-	{
-		ISFS_Close(nand_file_handler);
-		nand_file_handler = -1;
-	}
-	if (fat_file_handler != NULL)
-	{
-		fclose(fat_file_handler);
-		fat_file_handler = NULL;
-	}
+	std::string contents = source == StorageDevice::NAND
+		? ReadNandFile(NandHacksPath)
+		: ReadFatHacks(source);
+	if (source != StorageDevice::NAND && contents.empty())
+		return false;
 
-	//read the hacks file size
-	STACK_ALIGN(fstats, status, 1, 32);
-	u32 fileSize = 0;
-	switch(source)
+	// Existing NAND copies may have trailing zero padding.
+	const auto terminator = contents.find('\0');
+	const size_t end = terminator == std::string::npos ? contents.size() : terminator;
+	system_hack hack;
+	for (size_t start = 0; start < end;)
 	{
-		case StorageDevice::Auto:		
-		default:
-			fat_file_handler = fopen(BuildPath("/apps/priiloader/hacks_hash.ini", source).c_str(),"rb");
-			if(!fat_file_handler)
-			{
-				gprintf("fopen error : %s", strerror(errno));
-			}
-			else
-			{
-				fseek( fat_file_handler, 0, SEEK_END );
-				fileSize = ftell(fat_file_handler);
-				fseek( fat_file_handler, 0, SEEK_SET);
-			}
-			break;
-		case StorageDevice::NAND:
-			nand_file_handler = ISFS_Open("/title/00000001/00000002/data/hackshas.ini", 1);
-			if (nand_file_handler < 0)
-			{
-				gprintf("LoadHacks : hacks_hash.ini not on FAT or Nand. ISFS_Open error %d", nand_file_handler);
-				break;
-			}
+		size_t next = contents.find_first_of("\r\n", start);
+		if (next == std::string::npos || next > end)
+			next = end;
+		std::string line = trim(contents.substr(start, next - start));
+		start = next + 1;
 
-			ISFS_GetFileStats(nand_file_handler, status);
-			fileSize = status->file_length;
-			break;
-	}
-
-	if (fileSize == 0)
-	{
-		if (source != StorageDevice::NAND)
-			gprintf("Error \"hacks_hash.ini\" is 0 byte!");
-
-		if (source == StorageDevice::NAND)
+		if (line.empty())
+			continue;
+		if (line.front() == '[' && line.back() == ']')
 		{
-			ISFS_Close(nand_file_handler);
-			nand_file_handler = -1;
-		}			
-		else
-		{
-			if(fat_file_handler)
-				fclose(fat_file_handler);
-			fat_file_handler = NULL;
+			_addOrRejectHack(hack);
+			hack = {};
 		}
+		_processLine(hack, line);
+	}
+	_addOrRejectHack(hack);
 
-		return 0;
+	const u32 version = GetSysMenuVersion();
+	if (source != StorageDevice::NAND && std::none_of(system_hacks.begin(), system_hacks.end(),
+		[version](const system_hack& entry) { return entry.IsVisibleOn(version); }))
+		return false;
+
+	// Keep legacy file indices, including built-ins already listed in the INI.
+	// New built-ins go after those rows so an old state file can still be read.
+	fileHackCount = system_hacks.size();
+	for (const auto& definition : BuiltinHacks)
+	{
+		auto existing = std::find_if(system_hacks.begin(), system_hacks.end(),
+			[&](const system_hack& entry) { return entry.builtin == definition.id; });
+		if (existing == system_hacks.end())
+		{
+			system_hacks.emplace_back();
+			existing = system_hacks.end() - 1;
+		}
+		existing->desc = definition.description;
+		existing->masterID.clear();
+		existing->requiredID.clear();
+		existing->min_version = definition.minVersion;
+		existing->max_version = definition.maxVersion;
+		existing->builtin = definition.id;
+	}
+	if (source != StorageDevice::NAND)
+		fatHacksContents.swap(contents);
+
+	const auto saved = ReadNandFile(NandStatesPath);
+	const bool hasBuiltinState = saved.size() >= BuiltinStateSize &&
+		memcmp(saved.data() + saved.size() - BuiltinStateSize,
+			BuiltinStateMarker, sizeof(BuiltinStateMarker)) == 0;
+	const size_t savedFileHackCount = saved.size() - (hasBuiltinState ? BuiltinStateSize : 0);
+	const bool sameFileRows = savedFileHackCount == fileHackCount;
+	// The restored vWii hack was appended, so older row indices still match.
+	const bool beforePillarboxingRestore = hasBuiltinState && fileHackCount > 0 &&
+		savedFileHackCount == fileHackCount - 1 &&
+		system_hacks[fileHackCount - 1].desc == "Remove Pillarboxing Completely";
+	states_hash.resize(system_hacks.size(), 0);
+	for (size_t i = 0; i < system_hacks.size(); ++i)
+	{
+		const auto& entry = system_hacks[i];
+		if (!entry.IsVisibleOn(version))
+			continue;
+
+		if (entry.builtin != BuiltinMenuHack::None && hasBuiltinState)
+			states_hash[i] = (saved.back() & BuiltinStateBit(entry.builtin)) != 0;
+		else if ((sameFileRows || beforePillarboxingRestore) && i < savedFileHackCount)
+			states_hash[i] = saved[i] == 1;
+	}
+	return true;
+}
+
+bool SaveSystemHacks()
+{
+	if (!fatHacksContents.empty() &&
+		!WriteNandFile(NandHacksPath, fatHacksContents.data(), fatHacksContents.size()))
+	{
+		gprintf("Could not save hacks_hash.ini to NAND");
+		return false;
 	}
 
-	//Process File
-	std::string line;
-	system_hack new_hack;
-
-	while (GetLine(source == StorageDevice::NAND, line, fileSize))
+	// Store built-in toggles by ID so changing or unplugging a hacks INI
+	// cannot change their saved settings.
+	u8 builtinState = 0;
+	for (size_t i = 0; i < system_hacks.size(); ++i)
 	{
-		//Specs of this loop/function : 
-		// - read the line and put it in the correct part of the hack
-		// - if we read a description while we already have one, we will check if the hack is complete, and push it to the list if it is
-		//																								-> if it isn't complete, drop it
-		// - the same will be done with patches
-		// - if hash or offset is found -> we don't have a patch yet		-> drop patch and start anew
-		//								-> we have a patch					-> we start a new one
-		// - if patch is found			-> and we don't have a hash/offset	-> ignore
-		//								-> we have a hash/offset			-> append
-		// - amount will be ignored. its not really needed...
-		//_processLine will place everything in the correct spot in the struct/class & add new patches if needed
-
-		//new hack? process previous one and add it
-		if(line.front() == '[' && line.back() == ']')
-		{
-			_addOrRejectHack(new_hack);
-			//new_hack.amount = 0;
-			new_hack.desc.clear();
-			new_hack.masterID.clear(); 
-			new_hack.requiredID.clear(); 
-			new_hack.max_version = 0;
-			new_hack.min_version = 0;
-			new_hack.patches.clear();
-		}
-
-		_processLine(new_hack,line);
+		if (system_hacks[i].builtin != BuiltinMenuHack::None && states_hash[i] == 1)
+			builtinState |= BuiltinStateBit(system_hacks[i].builtin);
+	}
+	std::vector<u8> saved(states_hash.begin(), states_hash.begin() + fileHackCount);
+	saved.insert(saved.end(), std::begin(BuiltinStateMarker), std::end(BuiltinStateMarker));
+	saved.push_back(builtinState);
+	if (!WriteNandFile(NandStatesPath, saved.data(), saved.size()))
+	{
+		gprintf("Could not save System Menu hack settings");
+		return false;
 	}
 
-	//add or reject the last hack we were working on
-	_addOrRejectHack(new_hack);
-
-	//cleanup on aisle 4
-	if (source == StorageDevice::NAND)
-	{
-		ISFS_Close(nand_file_handler);
-		nand_file_handler = -1;
-	}
-	else
-	{
-		if(fat_file_handler)
-			fclose(fat_file_handler);
-		fat_file_handler = NULL;
-	}
-
-	//Load the states_hash
-	nand_file_handler = ISFS_Open("/title/00000001/00000002/data/hacksh_s.ini", 1|2);
-
-	if(nand_file_handler > 0)
-	{
-		STACK_ALIGN(fstats, status, 1, 32);
-		memset( status, 0, sizeof(fstats) );
-
-		if(ISFS_GetFileStats( nand_file_handler, status)<0)
-		{
-			ISFS_Close( nand_file_handler );
-			return 0;
-		}
-
-		//if the file is not the same size as the loaded hacks, we ignore the file
-		if(status->file_length == system_hacks.size())
-		{
-			u8 *fbuf = static_cast<u8 *>(mem_align( 32, ALIGN32(status->file_length) ));
-			if( fbuf == NULL )
-			{
-				error = ERROR_MALLOC;
-				ISFS_Close( nand_file_handler );
-				return 0;
-			}
-			memset( fbuf, 0, status->file_length );
-
-			if(ISFS_Read( nand_file_handler, fbuf, status->file_length )< (s32)status->file_length )
-			{
-				ISFS_Close( nand_file_handler );
-				mem_free(fbuf);
-				return 0;
-			}
-
-			for(u32 i = 0;i < status->file_length;i++)
-			{
-				states_hash.push_back(fbuf[i]);
-			}		
-
-			mem_free(fbuf);
-
-			/*	Disable all hacks that are either not for this version 
-				-OR- 
-				master hacks (as they will be re-enabled later if needed)*/
-			u32 sysver = GetSysMenuVersion();
-			for( u32 i=0; i < system_hacks.size(); ++i)
-			{
-				
-				if (system_hacks[i].masterID.length() > 0 || 
-					system_hacks[i].max_version < sysver || 
-					system_hacks[i].min_version > sysver)	
-				{
-					states_hash[i] = 0; 
-				}			
-			}
-		}
-	}
-
-	//the hack sizes don't match. reset the states
-	if(states_hash.size() != system_hacks.size())
-	{
-		states_hash.clear();
-		while(states_hash.size() != system_hacks.size())
-		{
-			states_hash.push_back(0);
-		}
-	}
-	
-	//if an actual ISFS error was given -> recreate
-	if (nand_file_handler < -1)
-	{
-		//delete file if it exists
-		ISFS_Delete("/title/00000001/00000002/data/hacksh_s.ini");
-
-		//file not found or not correct size - create a new one
-		nand_file_handler = ISFS_CreateFile("/title/00000001/00000002/data/hacksh_s.ini", 0, 3, 3, 3);
-		if(nand_file_handler < 0 )
-		{		
-			gprintf("LoadHacks : hacksh_s(states) could not be created. ISFS_CreateFile error %d", nand_file_handler);
-			return 0;
-		}
-
-		nand_file_handler = ISFS_Open("/title/00000001/00000002/data/hacksh_s.ini", 1|2 );
-		if( nand_file_handler < 0 )
-		{
-			gprintf("LoadHacks : hacksh_s(states) could not be loaded. ISFS_Open error %d", nand_file_handler);
-			return 0;
-		}
-
-		ISFS_Write( nand_file_handler, &states_hash[0], sizeof( u8 ) * system_hacks.size() );
-	}	
-
-	if(nand_file_handler >= 0)
-		ISFS_Close( nand_file_handler );
-	nand_file_handler = -1;
-
-	return 1;
+	return true;
 }

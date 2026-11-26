@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <app version="1">
-  <name>Priiloader Installer</name>
+  <name>Priiloader Fork Installer</name>
   <coder>DacoTaco</coder>
   <version>%PRIILOADER_VERSION%</version>
   <release_date>%PRIILOADER_BUILDDATE%</release_date>
-  <short_description>Preloader Mod</short_description> 
+  <short_description>Priiloader with GX deflicker off and DualShock 3 input</short_description>
   <long_description>Priiloader is the follow up from Crediar's Preloader.
 	This Installer can install or remove a priiloader installation. After installation you can access Priiloader by holding the Reset button as you power on your Wii.		
 	Priiloader is an app that replaces the first part of the System Menu that gets booted. This allows it to load before the actual Wii Menu.	

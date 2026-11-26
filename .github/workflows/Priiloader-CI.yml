@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
 
     container:
-      image: docker://devkitpro/devkitppc
+      image: docker://devkitpro/devkitppc:20261016
       options: --cpus 2
     
     steps:

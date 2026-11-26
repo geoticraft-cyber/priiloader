@@ -170,7 +170,7 @@ u32 _loadElf(const Elf32_Ehdr *ElfHdr, u8* binary)
 u32 _loadDol(dolhdr * hdr, u8* binary)
 {
 	//copy text sections
-	for (s8 i = 0; i < 6; i++) 
+	for (unsigned i = 0; i < sizeof(hdr->sizeText) / sizeof(hdr->sizeText[0]); i++)
 	{
 		if ((!hdr->sizeText[i]) || (hdr->addressText[i] < 0x100)) 
 			continue;
@@ -239,6 +239,7 @@ u32 _loadApplication(u8* binary, struct __argv* args)
 		// Copy the ancast image to the location
 		_memcpy(dest, AncastHdr, totalImageSize);
 		DCFlushRangeNoGlobalSync(dest, totalImageSize);
+		ICInvalidateRange(dest, totalImageSize);
 
 		// Set the entrypoint to the body
 		entrypoint = ESPRESSO_ANCAST_LOCATION_VIRT + sizeof(EspressoAncastHeader);

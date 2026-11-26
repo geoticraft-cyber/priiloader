@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 */
 
 #include <gccore.h>
+#include <algorithm>
 #include <malloc.h>
 #include <string.h>
 #include <ogc/sha.h>
@@ -37,6 +38,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "IOS.hpp"
 #include "state.h"
 #include "patches.h"
+#include "Deflicker.h"
+#include "MenuBootPatch.h"
 #include "Video.h"
 #include "vWii.h"
 
@@ -118,13 +121,8 @@ u32 GetSysMenuVersion( void )
 	return sysver;
 }
 
-static bool DecryptvWiiSysMenu(void* data)
+static bool DecryptvWiiSysMenu(EspressoAncastHeader* anc)
 {
-	dolhdr* dol = static_cast<dolhdr*>(data);
-
-	// The ancast image will be in the first data section
-	EspressoAncastHeader* anc = (EspressoAncastHeader*) ((u32) data + dol->offsetData[0]);
-
 	// Verify the ancast image
 	if (anc->header_block.magic != ANCAST_MAGIC)
 	{
@@ -292,13 +290,14 @@ static void PatchvWiiSysMenu(u8* mem_block, u32 max_address)
 	}
 }
 
-void BootMainSysMenu( void )
+void BootMainSysMenu()
 {	
 	//boot info
 	s8* ticket = NULL;
 
 	//loader & boot file
 	void* binary = NULL;
+	void* binaryAllocation = NULL;
 	u32 bootfile_size = 0;
 	u8* patch_ptr = NULL;
 	void* loader_addr = NULL;
@@ -312,9 +311,10 @@ void BootMainSysMenu( void )
 		auto TitleInfo = std::make_unique<TitleInformation>(SYSTEMMENU_TITLEID);
 		//get the TMD. we need the TMD, not views, as SM 1.0's boot index != last content
 		auto smTmd = TitleInfo->GetTMD();
+		const bool supportsDualShock3 = !smTmd->vwii_title && smTmd->title_version == 513;
 		gdprintf("ios version: %u",(u8)smTmd->sys_version);
 
-		if (smTmd->boot_index > smTmd->num_contents)
+		if (smTmd->boot_index >= smTmd->num_contents)
 		{
 			error = ERROR_SYSMENU_GETTMDFAILED;
 			throw ("Invalid boot index " + std::to_string(smTmd->boot_index));
@@ -351,12 +351,25 @@ void BootMainSysMenu( void )
 		}
 		bootfile_size = status->file_length;
 
-		binary = mem_align(32, ALIGN32(bootfile_size) );
-		if(!binary)
+		gprintf("loading hacks");
+		LoadSystemHacks(StorageDevice::NAND);
+		const bool useBuiltinHacks = !smTmd->vwii_title && SupportsMenuBootHacks(smTmd->title_version);
+		const bool bootSd = useBuiltinHacks && IsBuiltinMenuHackEnabled(BuiltinMenuHack::BootSdMenu);
+		const bool framebuffer = useBuiltinHacks && IsBuiltinMenuHackEnabled(BuiltinMenuHack::Framebuffer480);
+		const bool useDualShock3 = supportsDualShock3 && IsBuiltinMenuHackEnabled(BuiltinMenuHack::DualShock3);
+		const bool color24Bit = useBuiltinHacks && IsBuiltinMenuHackEnabled(BuiltinMenuHack::DisableDither24Bit);
+		const bool patchMenu = useDualShock3 || bootSd || framebuffer || color24Bit;
+		// A 32-byte-aligned but non-64-byte-aligned buffer makes libogc hash in
+		// 4 KiB IPC requests, keeping validation fast without changing ISFS alignment.
+		const size_t prefix = patchMenu ? 32 : 0;
+		const size_t extraBytes = patchMenu ? MenuBootPatchExtraBytes() : 0;
+		binaryAllocation = mem_align(patchMenu ? 64 : 32, prefix + bootfile_size + extraBytes);
+		if (!binaryAllocation)
 		{
 			error = ERROR_MALLOC;
 			throw "binary allocation failed";
 		}
+		binary = static_cast<u8*>(binaryAllocation) + prefix;
 
 		if(ISFS_Read( fd, binary, bootfile_size) < (s32)bootfile_size)
 		{
@@ -364,20 +377,43 @@ void BootMainSysMenu( void )
 			throw "failed to read binary";
 		}
 		ISFS_Close(fd);
+		fd = 0;
+
+		size_t menuPayloadSize = 0;
+		if (patchMenu)
+		{
+			const auto patch = PrepareMenuBootPatch(binary, bootfile_size, smTmd->title_version,
+				useDualShock3, bootSd, framebuffer, color24Bit);
+			menuPayloadSize = patch.payloadSize;
+			for (const auto* failure : {patch.bootFileError, patch.dualShock3Error, patch.sdMenuError, patch.framebufferError, patch.colorError})
+			{
+				if (failure)
+					gprintf("%s", failure);
+			}
+		}
 
 		// If this is a vWii menu, it needs to be decrypted first
+		EspressoAncastHeader* ancast = nullptr;
 		if (smTmd->vwii_title)
 		{
 			gprintf("decrypting vwii sysmenu");
-			if (!DecryptvWiiSysMenu(binary))
+			const auto* dol = static_cast<const dolhdr*>(binary);
+			const u32 offset = bootfile_size >= sizeof(dolhdr) ? dol->offsetData[0] : 0;
+			if (offset < 0x100 || offset > bootfile_size ||
+				sizeof(EspressoAncastHeader) > bootfile_size - offset)
+			{
+				error = ERROR_SYSMENU_GENERAL;
+				throw "invalid vWii menu header offset";
+			}
+
+			ancast = reinterpret_cast<EspressoAncastHeader*>(static_cast<u8*>(binary) + offset);
+			if (ancast->info_block.body_size > bootfile_size - offset - sizeof(*ancast) ||
+				!DecryptvWiiSysMenu(ancast))
 			{
 				error = ERROR_SYSMENU_GENERAL;
 				throw "failed to decrypt vwii menu";
 			}
 		}
-
-		gprintf("loading hacks");
-		LoadSystemHacks(StorageDevice::NAND);
 
 		Input_Shutdown(false);
 		ShutdownMounts();
@@ -504,8 +540,8 @@ void BootMainSysMenu( void )
 				throw ("ES_Identify error " + std::to_string(ret));
 			}
 
-			if(ticket)
-				mem_free(ticket);
+		mem_free(ticket);
+		ticket = nullptr;
 		}
 
 		//ES_SetUID(TitleID);
@@ -513,7 +549,7 @@ void BootMainSysMenu( void )
 		gprintf("Hacks:%d",system_hacks.size());
 		u8* mem_block = static_cast<u8*>(binary);
 		u32 max_address = (u32)(mem_block + bootfile_size);
-		u32 size = 0;
+		u32 size = menuPayloadSize ? 8 + menuPayloadSize : 0;
 		u32 patch_cnt = 0;
 		
 		// Loop over sub-hacks to see which to enable and which's master to enable
@@ -559,7 +595,17 @@ void BootMainSysMenu( void )
 				throw "failed to malloc memory for patches";
 		}
 		size = 0;
-		
+		if (menuPayloadSize)
+		{
+			auto* patch = reinterpret_cast<offset_patch*>(patch_ptr);
+			patch->offset = MENU_DS3_BASE;
+			patch->patch_size = menuPayloadSize;
+			memcpy(patch->patch, mem_block + ALIGN32(bootfile_size), menuPayloadSize);
+			size = 8 + menuPayloadSize;
+			DCFlushRange(patch, size);
+			++patch_cnt;
+		}
+
 		for(u32 i = 0;i < system_hacks.size();i++)
 		{
 			if(states_hash[i] != 1)
@@ -602,7 +648,10 @@ void BootMainSysMenu( void )
 					std::copy(system_hacks[i].patches[y].hash.begin(), system_hacks[i].patches[y].hash.end(), temp_hash);
 					std::copy(system_hacks[i].patches[y].patch.begin(), system_hacks[i].patches[y].patch.end(), temp_patch);
 
-					while( add + (u32)mem_block < max_address)
+					const size_t span = std::max(sizeof(temp_hash), sizeof(temp_patch));
+					if (span > bootfile_size)
+						continue;
+					while (add <= bootfile_size - span)
 					{
 						if ( !memcmp(mem_block+add, temp_hash ,sizeof(temp_hash)) )
 						{
@@ -623,6 +672,14 @@ void BootMainSysMenu( void )
 			gprintf("applying vWii patches");
 
 			PatchvWiiSysMenu(mem_block, max_address);
+		}
+
+		if (IsBuiltinMenuHackEnabled(BuiltinMenuHack::RemoveDeflicker))
+		{
+			const size_t filtered = ancast
+				? PatchDeflickerInCode(ancast + 1, ancast->info_block.body_size)
+				: PatchWiiMenuDeflicker(binary, bootfile_size, smTmd->title_version);
+			gprintf("System Menu GX copy filter branches patched: %u", static_cast<unsigned>(filtered));
 		}
 
 		//prepare loader
@@ -681,12 +738,10 @@ void BootMainSysMenu( void )
 		mem_free(loader_addr);
 	if(ticket)
 		mem_free(ticket);
-	if(binary)
-		mem_free(binary);
+	if (binaryAllocation)
+		mem_free(binaryAllocation);
 	if(fd > 0)
 		ISFS_Close( fd );
 	Input_Init();
 	InitMounts(_mountCallback);
-
-	return;
 }

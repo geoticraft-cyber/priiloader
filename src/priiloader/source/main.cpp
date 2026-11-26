@@ -38,6 +38,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <gccore.h>
 #include <wiiuse/wpad.h>
 #include <ogc/sha.h>
+#include <ogc/lwp_watchdog.h>
 #include <ogc/usb.h>
 #include <ogc/machine/processor.h>
 #include <ogc/machine/asm.h>
@@ -52,6 +53,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 //Project files
 #include "Input.h"
+#include "Deflicker.h"
 #include "gitrev.h"
 #include "Global.h"
 #include "Video.h"
@@ -127,13 +129,8 @@ void SysHackHashSettings( void )
 	s16 cur_off=0;
 	u16 max_pos = 0;
 	u16 min_pos = 0;
-	s32 fd = 0;
 	bool redraw=true;
 	bool reload=true;
-	u8 mountedFlags = GetMountedFlags();
-	StorageDevice device = StorageDevice::Auto;
-	if (!HAS_SD_FLAG(mountedFlags) && !HAS_USB_FLAG(mountedFlags))
-		device = StorageDevice::NAND;
 
 	while(1)
 	{
@@ -143,10 +140,6 @@ void SysHackHashSettings( void )
 			ClearScreen();
 			PrintFormat(1, TEXT_OFFSET("Reloading Hacks..."), 208, "Reloading Hacks...");
 			sleep(1);
-			mountedFlags = GetMountedFlags();
-			device = StorageDevice::Auto;
-			if (!HAS_SD_FLAG(mountedFlags) && !HAS_USB_FLAG(mountedFlags))
-				device = StorageDevice::NAND;
 			reload = true;
 			min_pos = 0;
 			max_pos = 0;
@@ -157,30 +150,25 @@ void SysHackHashSettings( void )
 
 		if (reload)
 		{
-			gprintf("reloading...");
-			if (!LoadSystemHacks(device))
+			const u8 mounted = GetMountedFlags();
+			const bool preferUsb = settings->PreferredMountPoint == PreferredMountPoint::MOUNT_USB;
+			const StorageDevice sources[] = {
+				preferUsb ? StorageDevice::USB : StorageDevice::SD,
+				preferUsb ? StorageDevice::SD : StorageDevice::USB,
+				StorageDevice::NAND,
+			};
+			for (const auto source : sources)
 			{
-				if (GetMountedFlags() == 0)
-				{
-					PrintFormat(1, TEXT_OFFSET("Failed to mount FAT device"), 208 + 16, "Failed to mount FAT device");
-				}
-				else
-				{
-					PrintFormat(1, TEXT_OFFSET("Can't find device:/apps/priiloader/hacks_hash.ini"), 208 + 16, "Can't find device:/apps/priiloader/hacks_hash.ini");
-				}
-				PrintFormat(1, TEXT_OFFSET("Can't find hacks_hash.ini on NAND"), 208 + 16 + 16, "Can't find hacks_hash.ini on NAND");
-				sleep(5);
-				return;
+				if ((source == StorageDevice::NAND || (mounted & source)) && LoadSystemHacks(source))
+					break;
 			}
 			reload = false;
-			gprintf("loaded hacks");
 
 			//loop hacks file and see which one we show
 			_hacks.clear();
 			for (unsigned int i = 0; i < system_hacks.size(); ++i)
 			{
-				if (system_hacks[i].max_version >= SysVersion && system_hacks[i].min_version <= SysVersion
-					&& system_hacks[i].masterID.length() == 0)
+				if (system_hacks[i].IsVisibleOn(SysVersion))
 				{
 					hack_index hack;
 					hack.desc.assign(system_hacks[i].desc, 0, 39);
@@ -191,26 +179,8 @@ void SysHackHashSettings( void )
 				}
 			}
 
-			if (_hacks.size() == 0)
+			if (_hacks.empty())
 			{
-				mountedFlags = GetMountedFlags();
-				if (device == StorageDevice::Auto && HAS_SD_FLAG(mountedFlags) && HAS_USB_FLAG(mountedFlags))
-				{
-					device = settings->PreferredMountPoint == PreferredMountPoint::MOUNT_USB
-						? StorageDevice::SD
-						: StorageDevice::USB;
-					gprintf("switching to 2nd device...");
-					reload = 1;
-					continue;
-				}
-				else if (device != StorageDevice::NAND)
-				{
-					device = StorageDevice::NAND;
-					gprintf("switching to NAND...");
-					reload = 1;
-					continue;
-				}
-
 				PrintFormat(1, TEXT_OFFSET("Couldn't find any hacks for"), 208, "Couldn't find any hacks for");
 				PrintFormat(1, TEXT_OFFSET("System Menu version:vxxx"), 228, "System Menu version:v%d", SysVersion);
 				sleep(5);
@@ -242,150 +212,15 @@ void SysHackHashSettings( void )
 		{
 			if( (u16)cur_off == _hacks.size())
 			{
-				//first try to open the file on the SD card/USB, if we found it copy it, other wise skip
-				s8 fail = 0;
-				s32 ret;
-				FILE *in = NULL;
-				if (GetMountedFlags() != 0)
-				{
-					in = fopen (BuildPath("/apps/priiloader/hacks_hash.ini").c_str(),"rb");
-				}
+				if (SaveSystemHacks())
+					PrintFormat(0, 118, 64+(max_pos+5)*16, "settings saved");
 				else
-				{
-					gprintf("no FAT device found");
-				}
-				if (( HAS_SD_FLAG(GetMountedFlags()) && !__io_wiisd.isInserted() ) || ( HAS_USB_FLAG(GetMountedFlags()) && !__io_usbstorage.isInserted() ) )
-				{
-					PrintFormat( 0, 103, 64+(max_pos+5)*16, "saving failed : SD/USB error");
-					continue;
-				}
-				if( in != NULL )
-				{
-					//Read in whole file & create it on nand
-					fseek( in, 0, SEEK_END );
-					u32 size = ftell(in);
-					fseek( in, 0, 0);
-
-					//always have an aligned buffer/file
-					char *buf = static_cast<char*>(mem_align( 32, ALIGN32(size) ));
-					memset( buf, 0, ALIGN32(size) );
-					fread( buf, sizeof( char ), size, in );
-
-					fclose(in);
-
-					fd = ISFS_Open("/title/00000001/00000002/data/hackshas.ini", 1|2 );
-					if( fd >= 0 )
-					{
-						//File already exists, delete and recreate!
-						ISFS_Close( fd );
-						ret = ISFS_Delete("/title/00000001/00000002/data/hackshas.ini");
-						if( ret < 0)
-						{
-							fail=1;
-							mem_free(buf);
-							goto handle_hacks_fail;
-						}
-					}
-					ret = ISFS_CreateFile("/title/00000001/00000002/data/hackshas.ini", 0, 3, 3, 3);
-					if(ret < 0)
-					{
-						fail=2;
-						mem_free(buf);
-						goto handle_hacks_fail;
-					}
-					fd = ISFS_Open("/title/00000001/00000002/data/hackshas.ini", 1|2 );
-					if( fd < 0 )
-					{
-						ret = fd;
-						fail=3;
-						ISFS_Close( fd );
-						mem_free(buf);
-						goto handle_hacks_fail;
-					}
-					//write the file content, aligned by 32 so there are no issues having to read less then 32 bytes 
-					//(something something, isfs having to be 32 aligned)
-					ret = ISFS_Write( fd, buf, ALIGN32(size) );
-					if( ret < 0)
-					{
-						fail = 4;
-						ISFS_Close( fd );
-						mem_free(buf);
-						goto handle_hacks_fail;
-					}
-					ISFS_Close( fd );
-					mem_free(buf);
-				}
-handle_hacks_fail:
-				if(fail > 0)
-				{
-					gprintf("hacks_hash.ini save error %d(%d)",ret,fail);
-				}
-				
-				ret = 0;
-				fd = ISFS_Open("/title/00000001/00000002/data/hacksh_s.ini", 1|2 );
-
-				if( fd >= 0 )
-				{
-					//File already exists, delete and recreate!
-					ISFS_Close( fd );
-					ret = ISFS_Delete("/title/00000001/00000002/data/hacksh_s.ini");
-					if(ret <0)
-					{
-						fail = 5;
-						goto handle_hacks_s_fail;
-					}
-				}
-				ret = ISFS_CreateFile("/title/00000001/00000002/data/hacksh_s.ini", 0, 3, 3, 3);
-				if(ret < 0)
-				{
-					fail = 6;
-					goto handle_hacks_s_fail;
-				}
-				fd = ISFS_Open("/title/00000001/00000002/data/hacksh_s.ini", 1|2 );
-				if( fd < 0 )
-				{
-					ret = fd;
-					fail=7;
-					goto handle_hacks_s_fail;
-				}
-				ret = ISFS_Write( fd, &states_hash[0], states_hash.size() );
-				if(ret <0)
-				{
-					fail = 8;
-					ISFS_Close(fd);
-					goto handle_hacks_s_fail;
-				}
-
-				ISFS_Close( fd );
-handle_hacks_s_fail:
-				if(fail > 0)
-				{
-					gprintf("hacksh_s.ini save error %d(%d)",ret,fail);
-				}
-
-				if( fail > 0 )
-					PrintFormat( 0, 118, 64+(max_pos+5)*16, "saving failed");
-				else
-					PrintFormat( 0, 118, 64+(max_pos+5)*16, "settings saved");
+					PrintFormat(0, 118, 64+(max_pos+5)*16, "saving failed");
 			} 
 			else 
 			{
-				s32 j = 0;
-				u32 i = 0;
-				for(i=0; i<system_hacks.size(); ++i)
-				{
-					if( system_hacks[i].max_version >= SysVersion && system_hacks[i].min_version <= SysVersion
-							&& system_hacks[i].masterID.length() == 0)
-					{
-						if( cur_off == j++)
-							break;
-					}
-				}
-
-				if(states_hash[i])
-					states_hash[i]=0;
-				else 
-					states_hash[i]=1;
+				const u32 index = _hacks[cur_off].index;
+				states_hash[index] = !states_hash[index];
 
 				redraw = true;
 			}
@@ -1039,7 +874,8 @@ _exit:
 	mem_free(TitleIDs);
 	return;
 }
-s8 BootDolFromMem(void* binary , u8 HW_AHBPROT_ENABLED, struct __argv *args )
+s8 BootDolFromMem(void* binary, size_t size, u8 HW_AHBPROT_ENABLED, struct __argv* args,
+	bool patchDeflicker = true)
 {
 	if(binary == NULL)
 		return -1;
@@ -1050,6 +886,12 @@ s8 BootDolFromMem(void* binary , u8 HW_AHBPROT_ENABLED, struct __argv *args )
 
 	try
 	{
+		if (patchDeflicker)
+		{
+			const size_t filtered = PatchDeflickerInExecutable(binary, size);
+			gprintf("Homebrew GX copy filter branches patched: %u", static_cast<unsigned>(filtered));
+		}
+
 		//its an elf; lets start killing DVD :')
 		if(DVDDiscAvailable())
 		{
@@ -1253,7 +1095,7 @@ s8 BootDolFromFile( const char* Dir , u8 HW_AHBPROT_ENABLED,const std::vector<st
 		fread( binary, sizeof( u8 ), size, dol );
 		fclose(dol);
 
-		BootDolFromMem(binary, HW_AHBPROT_ENABLED, args);
+		BootDolFromMem(binary, size, HW_AHBPROT_ENABLED, args);
 		//we didn't boot, that ain't good
 		ret = -8;
 	}
@@ -1925,7 +1767,7 @@ void AutoBootDol( void )
 		ISFS_Close(fd);
 
 		//load it!
-		BootDolFromMem(binary,dol_settings->HW_AHBPROT_bit,argv);
+		BootDolFromMem(binary, status->file_length, dol_settings->HW_AHBPROT_bit, argv);
 	}
 	catch (const std::string& ex)
 	{
@@ -2303,7 +2145,7 @@ void CheckForUpdate()
 
 		sleep(1);
 		//load the fresh installer
-		BootDolFromMem(buffer,1,NULL);
+		BootDolFromMem(buffer, file_size, 1, NULL, false);
 		PrintFormat( 1, TEXT_OFFSET("Error Booting Update dol"), 224, "Error Booting Update dol");
 		sleep(5);
 	}
@@ -2767,7 +2609,7 @@ int main(int argc, char **argv)
 		{
 			cur_off++;
 
-			if (cur_off >= (error == ERROR_UPDATE ? 12 : 11))
+			if (cur_off >= 11)
 				cur_off = 0;
 
 			redraw=true;
@@ -2776,7 +2618,7 @@ int main(int argc, char **argv)
 			cur_off--;
 
 			if( cur_off < 0 )
-				cur_off = (error == ERROR_UPDATE ? 12 : 11) - 1;
+				cur_off = 10;
 
 			redraw=true;
 		}
@@ -2788,7 +2630,7 @@ int main(int argc, char **argv)
 #if VERSION_RC > 0
 			PrintFormat( 0, 16, rmode->viHeight - 64, "Priiloader v%d.%d.%d(RC%d)", VERSION.major, VERSION.minor, VERSION.patch, VERSION.sub_version);
 #else
-			PrintFormat (0, 16, rmode->viHeight - 64, "Priiloader v%d.%d.%d (r0x%08x)", VERSION.major, VERSION.minor, VERSION.patch, GIT_REV);
+			PrintFormat (0, 16, rmode->viHeight - 64, "Priiloader Fork v%d.%d.%d (r0x%08x)", VERSION.major, VERSION.minor, VERSION.patch, GIT_REV);
 #endif
 
 			PrintFormat( cur_off==0, TEXT_OFFSET("System Menu"), 64, "System Menu");

@@ -69,7 +69,7 @@ CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 sFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.S)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*))) 
+BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*))) menu_ds3.bin 
 LOADERFILE	:=	loader.bin
 
 #---------------------------------------------------------------------------------
@@ -200,6 +200,17 @@ loader: loader.bin.o
 loader.bin.o : ../$(LOADER)/loader.bin #this path is relative from the a path in $(SOURCES)
 	$(SILENTMSG) $(notdir $<)
 	$(bin2o)
+
+#---------------------------------------------------------------------------------
+# Build the freestanding code that executes within the 4.3U Wii Menu.
+menu_ds3.bin: ../menu_ds3/menu_options.c ../menu_ds3/payload.c ../menu_ds3/payload.h ../menu_ds3/entries.S ../menu_ds3/payload.ld ../include/DualShock3Hid.h
+	$(CC) -mcpu=750 -meabi -msdata=none -Os -ffreestanding -fno-builtin -fno-pic -fno-stack-protector -Wall -Wextra -Werror -c -o menu_ds3_payload.o ../menu_ds3/payload.c
+	$(CC) -mcpu=750 -meabi -msdata=none -Os -ffreestanding -fno-builtin -fno-pic -fno-stack-protector -Wall -Wextra -Werror -c -o menu_options.o ../menu_ds3/menu_options.c
+	$(CC) -mcpu=750 -c -o menu_ds3_entries.o ../menu_ds3/entries.S
+	$(CC) -mcpu=750 -meabi -nostdlib -Wl,--no-warn-rwx-segments,-T,../menu_ds3/payload.ld -o menu_ds3.elf menu_ds3_entries.o menu_ds3_payload.o menu_options.o -lgcc
+	powerpc-eabi-objcopy -O binary -j .payload menu_ds3.elf $@
+
+MenuBootPatch.o: menu_ds3.bin.o
 
 #---------------------------------------------------------------------------------
 # This rule links in binary data with the .bin,tik & tmd extension

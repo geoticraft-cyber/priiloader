@@ -2,9 +2,10 @@
 
 ## General questions:
 
-- **Do Remove Deflicker and 480p hack have any effect on the games?**  
-Priiloader hacks only work with the System Menu.  
-Currently, the only Hack that has any direct impact on games is the **[Wiimmfi Patch v4]**
+- **Which launches get the GX deflicker patch?**  
+  The fork patches recognized GX code in the System Menu and directly loaded
+  homebrew executables. See [video coverage](./FORK.md#video-coverage) for the
+  Homebrew Channel and other launchers.
 
 - **I enabled the Region Free Everything hack, why is my game still not booting?**  
 Region Free Everything does not work with every game.  

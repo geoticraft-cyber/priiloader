@@ -35,6 +35,17 @@ struct system_patch {
 	std::vector<uint8_t> patch;
 }ATTRIBUTE_ALIGN(32);
 
+enum class BuiltinMenuHack : u8
+{
+	None,
+	BootSdMenu,
+	Framebuffer480,
+	DualShock3,
+	RemovedForce576p, // Retired ID. Keep existing saved bits assigned to the same hacks.
+	RemoveDeflicker,
+	DisableDither24Bit
+};
+
 struct system_hack {
 	std::string desc;
 	std::string masterID;
@@ -42,12 +53,19 @@ struct system_hack {
 	u16 max_version = 0;
 	u16 min_version = 0;
 	std::vector< system_patch > patches;
+	BuiltinMenuHack builtin = BuiltinMenuHack::None;
+
+	bool HasPatch() const { return !patches.empty() || builtin != BuiltinMenuHack::None; }
+	bool AppliesTo(u32 version) const;
+	bool IsVisibleOn(u32 version) const { return masterID.empty() && HasPatch() && AppliesTo(version); }
 }ATTRIBUTE_ALIGN(32);
 
 extern std::vector<system_hack> system_hacks;
 extern std::vector<u8> states_hash;
 
-s8 LoadSystemHacks( StorageDevice source );
+bool LoadSystemHacks(StorageDevice source);
+bool SaveSystemHacks();
+bool IsBuiltinMenuHackEnabled(BuiltinMenuHack hack);
 s32 GetMasterHackIndexByID(const std::string& ID );
 
 #endif

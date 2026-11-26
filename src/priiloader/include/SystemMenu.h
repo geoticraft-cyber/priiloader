@@ -24,7 +24,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 #include <gctypes.h>
 
-void BootMainSysMenu(void);
+void BootMainSysMenu();
 u32 GetSysMenuIOS(void);
 u32 GetSysMenuVersion(void);
 
